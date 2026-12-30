@@ -1,0 +1,8 @@
+#:schema ../node_modules/@opencode/plugin/gui-experimental/plugin.schema.json
+id = "opencode-infinite"
+name = "OpenCode Infinite"
+version = "0.9.1"
+contract = "1.21"
+entry = "init.js"
+description = "OpenCode Infinite (hardened): WARP-only auto-rotation, usage dashboard and personalization on top of the bundled engine"
+capabilities = ["network", "process", "server-write"]
