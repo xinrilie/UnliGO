@@ -70,9 +70,9 @@ const AUTO_RESUME_TEXT: &str = "continue";
 /// Lead-in of the host's goal-loop resume synthetic. Distinct from the goal activation notice
 /// ("A goal is now active for this session."), which is a real turn boundary and must not be reverted.
 const GOAL_RESUME_PREFIX: &str = "continue working toward the active goal.";
-// Hardened build: only WARP (and NONE/direct) is allowed. Tor, Psiphon, Lantern,
+// Hardened build: only WARP and Psiphon (and NONE/direct) allowed as fallback. Tor, Lantern,
 // URnetwork, public proxy lists, SOCKS and VPN-client rotation are intentionally disabled.
-const MODES: [&str; 1] = ["WARP"];
+const MODES: [&str; 2] = ["WARP", "PSIPHON"];
 const LISTS: [&str; 0] = [];
 
 #[derive(Clone, Default)]
@@ -1319,10 +1319,10 @@ pub(crate) async fn rotate_cancellable(m: String, cancel_at: Option<u64>) -> Res
     if is_cancelled(cancel_at) {
         return Ok(stopped_value(m));
     }
-    if m != "WARP" && m != "NONE" {
+    if m != "WARP" && m != "PSIPHON" && m != "NONE" {
         return Ok(serde_json::json!({
             "ok": false,
-            "message": format!("{m} is disabled in this hardened build. Use WARP or NONE."),
+            "message": format!("{m} is disabled in this hardened build. Use WARP, PSIPHON or NONE."),
         }));
     }
     let res = match m.as_str() {
@@ -1350,10 +1350,10 @@ pub(crate) async fn rotate_cancellable(m: String, cancel_at: Option<u64>) -> Res
 
 /// Port of `applyMode` (`infinite.ts:1146`).
 pub async fn apply_mode(next: String) -> Result<Value, String> {
-    if next != "WARP" && next != "NONE" {
+    if next != "WARP" && next != "PSIPHON" && next != "NONE" {
         return Ok(serde_json::json!({
             "ok": false,
-            "message": format!("{next} is disabled in this hardened build. Use WARP or NONE."),
+            "message": format!("{next} is disabled in this hardened build. Use WARP, PSIPHON or NONE."),
         }));
     }
     set_mode(next.clone()).await?;
@@ -1859,11 +1859,11 @@ async fn switch_mode_inner(next: String, cancel_active_rotation: bool) -> Result
     let started = Instant::now();
     let next = next.trim().to_ascii_uppercase();
     let mode = if next.is_empty() { "NONE".to_string() } else { next };
-    if mode != "WARP" && mode != "NONE" {
+    if mode != "WARP" && mode != "PSIPHON" && mode != "NONE" {
         return Ok(serde_json::json!({
             "ok": false,
             "mode": load_saved().mode,
-            "message": format!("{mode} is disabled in this hardened build. Use WARP or NONE."),
+            "message": format!("{mode} is disabled in this hardened build. Use WARP, PSIPHON or NONE."),
         }));
     }
 
