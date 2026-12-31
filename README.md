@@ -5,6 +5,12 @@ answers `provider.free-limit`, the plugin changes the exit IP, checks the new ro
 same request inside the running session — in normal OpenCode, for the CLI/TUI, the server and
 OpenCode Desktop. No patched fork.
 
+> **UnliGO hardened fork.** This repository is a hardened fork of
+> [opencode-infinite](https://gitlab.com/jekooo/opencode-infinite). It keeps the built-in WARP
+> tunnel as the primary route, uses Psiphon as the automatic fallback when WARP is rate-limited,
+> and disables Tor, Lantern, Auto JB and DeepAI. Prebuilt binaries are not committed; stage or
+> build them with `plugin/install.ps1`.
+
 Rotates through the built-in WARP tunnel, Tor or public proxies, and exposes
 `/infinite status | start | stop | new-ip | auto | warp | tor | proxy | direct | forget`.
 
