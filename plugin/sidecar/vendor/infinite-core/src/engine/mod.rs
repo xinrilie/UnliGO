@@ -2349,6 +2349,15 @@ pub(crate) async fn rotate_until_answer_from(
     // A route that keeps answering "limit" on fresh exits is spent, not unlucky. Under Auto it
     // hands over to the next route instead of spending every attempt on the same one.
     let mut limit_streak = i64::from(state == "limit");
+    // Exit addresses this hunt already saw answer "limit" or fail the probe. Rotating WARP can
+    // hand back the very same Cloudflare address; probing it again only burns time.
+    let mut bad_ips: HashSet<String> = HashSet::new();
+    if state != "ok"
+        && let Some(ip) = net["ip"].as_str()
+    {
+        bad_ips.insert(ip.to_string());
+    }
+    let mut same_ip_streak = 0_i64;
     // Every attempt the person set is used: a rotation that fails or an address that cannot be
     // tested is one spent attempt, not the end of the search.
     while state != "ok" && (load_saved().rotate_forever || tries < last_try) {
@@ -2383,7 +2392,12 @@ pub(crate) async fn rotate_until_answer_from(
         // searched. Only an unlimited loop hands over early, and even then the hand-off below is
         // the single place that changes route -- calling auto_next from inside the loop used to
         // cancel the rotation it was running in.
-        if forever && route_is_spent(fails, limit_streak, load_saved().auto_route) {
+        // In until-success mode WARP hands over to Psiphon once it looks spent, but Psiphon keeps
+        // searching its cleaner exits instead of bouncing back to a blocked WARP.
+        if forever
+            && route_is_spent(fails, limit_streak, load_saved().auto_route)
+            && load_saved().mode != "PSIPHON"
+        {
             break;
         }
         let cur_mode = load_saved().mode;
@@ -2446,17 +2460,54 @@ pub(crate) async fn rotate_until_answer_from(
         }
         net = again;
         let ip_s = net["ip"].as_str().map(ToOwned::to_owned);
+        let repeated_bad_ip = ip_s.as_deref().is_some_and(|ip| bad_ips.contains(ip));
+        if repeated_bad_ip {
+            let ip_label = ip_s.as_deref().unwrap_or("unknown");
+            let saved_mode = load_saved().mode;
+            let mode_lbl = probe::mode_label(&saved_mode);
+            same_ip_streak += 1;
+            fails += 1;
+            emit_rotate_progress(
+                tries,
+                budget,
+                forever,
+                format!(
+                    "{mode_lbl} returned the same address {ip_label}; skipping the repeat probe — {}…",
+                    attempt_label(tries, budget, forever)
+                ),
+                ip_s.clone(),
+            );
+            if load_saved().auto_route && same_ip_streak >= 2 {
+                state = "failed".to_string();
+                break;
+            }
+            let pause = if forever {
+                forever_pause_for(same_ip_streak - 1, false)
+            } else {
+                Duration::from_secs(1)
+            };
+            if cancellable_sleep(pause, Some(cancel_at)).await {
+                return Ok(stopped_value(load_saved().mode));
+            }
+            continue;
+        }
+        same_ip_streak = 0;
         let ip_label = ip_s.as_deref().unwrap_or("new IP");
         emit_rotate_progress(
             tries,
             budget,
             forever,
             format!("Testing {ip_label} — {}…", attempt_label(tries, budget, forever)),
-            ip_s,
+            ip_s.clone(),
         );
         state = probe_state(command.clone(), Some(cancel_at), probe_model.as_deref()).await;
         if state == "stopped" || rotation_cancelled(cancel_at) {
             return Ok(stopped_value(load_saved().mode));
+        }
+        if state != "ok"
+            && let Some(ip) = ip_s
+        {
+            bad_ips.insert(ip);
         }
         if state == "failed" {
             fails += 1;
@@ -2712,6 +2763,18 @@ fn superseded_or_stopped(startup: Option<u64>, start: u64, stop_gen: u64) -> Val
 
 /// Auto only: the next route of `AUTO_ORDER`, after the one in use, that connects and whose address
 /// answers. When none does, the route in use is put back.
+async fn sleep_watch_stop(dur: Duration, stop_gen: u64) -> bool {
+    let until = Instant::now() + dur;
+    while Instant::now() < until {
+        if stop_changed(stop_gen) {
+            return true;
+        }
+        let rem = until.saturating_duration_since(Instant::now());
+        tokio::time::sleep(rem.min(Duration::from_millis(200))).await;
+    }
+    stop_changed(stop_gen)
+}
+
 pub(super) async fn auto_next(command: &[String], probe_model: Option<&str>) -> Option<Value> {
     let stop_gen = stop_generation();
     let start = switch_ticket();
@@ -2746,22 +2809,43 @@ pub(super) async fn auto_next(command: &[String], probe_model: Option<&str>) -> 
         let mut tries = 1_i64;
         let mut state = probe_state(command.to_vec(), None, probe_model).await;
         let mut net = v;
-        while state != "ok" && (forever || tries < budget) {
+        let mut fails = i64::from(state == "failed");
+        let mut limit_streak = i64::from(state == "limit");
+        let mut same_ip_streak = 0_i64;
+        let mut bad_ips: HashSet<String> = HashSet::new();
+        if state != "ok"
+            && let Some(ip) = net["ip"].as_str()
+        {
+            bad_ips.insert(ip.to_string());
+        }
+        while state != "ok" {
             if cut_after(start) {
                 return Some(superseded());
             }
             if stop_changed(stop_gen) {
                 return Some(stopped_value(load_saved().mode));
             }
-            let saved_mode = load_saved().mode;
-            let cur_label = probe::mode_label(&saved_mode);
+            let mode_now = load_saved().mode;
+            if mode_now.is_empty() || mode_now == "NONE" {
+                break;
+            }
+            // Only Psiphon under until-success keeps searching without a cap. WARP hands over
+            // again once it proves spent, so a blocked WARP cannot spin forever here.
+            let unlimited = forever && mode_now == "PSIPHON";
+            let route_spent = forever
+                && mode_now == "WARP"
+                && (fails >= 2 || limit_streak >= 2 || same_ip_streak >= 2);
+            if !unlimited && (tries >= budget || route_spent) {
+                break;
+            }
+            let cur_label = probe::mode_label(&mode_now);
             emit_rotate_progress(
                 tries + 1,
                 budget,
-                forever,
+                unlimited,
                 format!(
                     "Previous IP {state}. Changing {cur_label} IP — {}…",
-                    attempt_label(tries + 1, budget, forever)
+                    attempt_label(tries + 1, budget, unlimited)
                 ),
                 None,
             );
@@ -2784,11 +2868,74 @@ pub(super) async fn auto_next(command: &[String], probe_model: Option<&str>) -> 
                 return Some(stopped_value(load_saved().mode));
             }
             if rotated["ok"].as_bool() != Some(true) {
+                fails += 1;
                 state = "failed".to_string();
+                let pause = if forever {
+                    forever_pause_for((tries - budget).max(0), false)
+                } else {
+                    Duration::from_secs(1)
+                };
+                if sleep_watch_stop(pause, stop_gen).await {
+                    return Some(stopped_value(load_saved().mode));
+                }
                 continue;
             }
             net = rotated;
+            let ip_s = net["ip"].as_str().map(ToOwned::to_owned);
+            if ip_s.as_deref().is_some_and(|ip| bad_ips.contains(ip)) {
+                let ip_label = ip_s.as_deref().unwrap_or("unknown");
+                same_ip_streak += 1;
+                fails += 1;
+                emit_rotate_progress(
+                    tries,
+                    budget,
+                    unlimited,
+                    format!(
+                        "{cur_label} returned the same address {ip_label}; skipping the repeat probe — {}…",
+                        attempt_label(tries, budget, unlimited)
+                    ),
+                    ip_s.clone(),
+                );
+                if forever && mode_now == "WARP" && same_ip_streak >= 2 {
+                    state = "failed".to_string();
+                    break;
+                }
+                let pause = if forever {
+                    forever_pause_for(same_ip_streak - 1, false)
+                } else {
+                    Duration::from_secs(1)
+                };
+                if sleep_watch_stop(pause, stop_gen).await {
+                    return Some(stopped_value(load_saved().mode));
+                }
+                continue;
+            }
+            same_ip_streak = 0;
             state = probe_state(command.to_vec(), None, probe_model).await;
+            if stop_changed(stop_gen) {
+                return Some(stopped_value(load_saved().mode));
+            }
+            if state != "ok"
+                && let Some(ip) = ip_s
+            {
+                bad_ips.insert(ip);
+            }
+            if state == "failed" {
+                fails += 1;
+            } else {
+                fails = 0;
+            }
+            limit_streak = if state == "limit" { limit_streak + 1 } else { 0 };
+            if state != "ok" {
+                let pause = if forever {
+                    forever_pause_for((tries - budget).max(0), state == "limit")
+                } else {
+                    Duration::from_secs(1)
+                };
+                if sleep_watch_stop(pause, stop_gen).await {
+                    return Some(stopped_value(load_saved().mode));
+                }
+            }
         }
         if state == "ok" {
             if stop_changed(stop_gen) {
