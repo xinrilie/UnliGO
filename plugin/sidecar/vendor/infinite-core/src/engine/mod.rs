@@ -2735,14 +2735,67 @@ pub(super) async fn auto_next(command: &[String], probe_model: Option<&str>) -> 
         if v["superseded"].as_bool() == Some(true) {
             return Some(v);
         }
-        if v["ok"].as_bool() == Some(true)
-            && probe_state(command.to_vec(), None, probe_model).await == "ok"
-        {
+        if v["ok"].as_bool() != Some(true) {
+            continue;
+        }
+        // The fallback route connected, but its first exit may already be spent ("limit") or
+        // fail the probe. Keep rotating this route within the attempts budget instead of
+        // giving up and failing closed on the original rate-limited route.
+        let forever = load_saved().rotate_forever;
+        let budget = load_saved().attempts.max(1);
+        let mut tries = 1_i64;
+        let mut state = probe_state(command.to_vec(), None, probe_model).await;
+        let mut net = v;
+        while state != "ok" && (forever || tries < budget) {
+            if cut_after(start) {
+                return Some(superseded());
+            }
+            if stop_changed(stop_gen) {
+                return Some(stopped_value(load_saved().mode));
+            }
+            let saved_mode = load_saved().mode;
+            let cur_label = probe::mode_label(&saved_mode);
+            emit_rotate_progress(
+                tries + 1,
+                budget,
+                forever,
+                format!(
+                    "Previous IP {state}. Changing {cur_label} IP — {}…",
+                    attempt_label(tries + 1, budget, forever)
+                ),
+                None,
+            );
+            let rotated = {
+                let _guard = switch_lock().lock().await;
+                let current_mode = load_saved().mode;
+                if current_mode.is_empty() || current_mode == "NONE" {
+                    break;
+                }
+                match rotate_cancellable(current_mode, None).await {
+                    Ok(v) => remember_result(v),
+                    Err(_) => serde_json::json!({ "ok": false, "message": "rotation failed" }),
+                }
+            };
+            if stop_changed(stop_gen) {
+                return Some(stopped_value(load_saved().mode));
+            }
+            tries += 1;
+            if rotated["stopped"].as_bool() == Some(true) {
+                return Some(stopped_value(load_saved().mode));
+            }
+            if rotated["ok"].as_bool() != Some(true) {
+                state = "failed".to_string();
+                continue;
+            }
+            net = rotated;
+            state = probe_state(command.to_vec(), None, probe_model).await;
+        }
+        if state == "ok" {
             if stop_changed(stop_gen) {
                 return Some(stopped_value(load_saved().mode));
             }
             set_auto_blocked(false);
-            return Some(remember_result(v));
+            return Some(remember_result(net));
         }
     }
     if cut_after(start) {
