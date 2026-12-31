@@ -55,7 +55,7 @@ const LANTERN_HTTP: u16 = 18122;
 const LANTERN_SOCKS: u16 = 18123;
 const BURNED_MAX: usize = 200;
 const BURNED_FORGET_MS: f64 = 24.0 * 60.0 * 60.0 * 1000.0;
-const LIMITED_IP_MAX: usize = 500;
+const LIMITED_IP_MAX: usize = 150;
 const LIMITED_IP_TTL_BASE_MS: f64 = 30.0 * 60_000.0;
 const LIMITED_IP_TTL_MAX_MS: f64 = 24.0 * 60.0 * 60.0 * 1000.0;
 const LOCK_TTL_MS: f64 = 5.0 * 60_000.0;
@@ -332,13 +332,22 @@ pub(self) fn load_saved() -> Saved {
             limited_ips: raw["limitedIps"]
                 .as_object()
                 .map(|m| {
-                    m.iter()
+                    let mut entries: Vec<(String, LimitedIp)> = m
+                        .iter()
                         .filter_map(|(ip, v)| {
                             let until = v["until"].as_f64()?;
                             let ttl = v["ttl"].as_f64().unwrap_or(LIMITED_IP_TTL_BASE_MS);
                             Some((ip.clone(), LimitedIp { until, ttl }))
                         })
-                        .collect()
+                        .collect();
+                    if entries.len() > LIMITED_IP_MAX {
+                        // Drop the entries closest to expiry first so the growth stays bounded.
+                        entries.sort_by(|a, b| {
+                            b.1.until.partial_cmp(&a.1.until).unwrap_or(std::cmp::Ordering::Equal)
+                        });
+                        entries.truncate(LIMITED_IP_MAX);
+                    }
+                    entries.into_iter().collect()
                 })
                 .unwrap_or_default(),
             warp_stable: raw["warpStable"].as_bool().unwrap_or(false),
