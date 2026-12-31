@@ -350,11 +350,27 @@ fn next_region(previous: &str) -> String {
     if !configured.is_empty() {
         return configured;
     }
-    let pool: Vec<&str> = REGIONS
+    let tried = st()
+        .lock()
+        .ok()
+        .map(|g| g.psiphon_tried.clone())
+        .unwrap_or_default();
+    let mut pool: Vec<&str> = REGIONS
         .iter()
         .copied()
-        .filter(|region| *region != previous)
+        .filter(|region| *region != previous && !tried.contains(*region))
         .collect();
+    if pool.is_empty() {
+        // One full walk of every region is enough before retrying the cycle.
+        if let Ok(mut g) = st().lock() {
+            g.psiphon_tried.clear();
+        }
+        pool = REGIONS
+            .iter()
+            .copied()
+            .filter(|region| *region != previous)
+            .collect();
+    }
     if pool.is_empty() {
         return String::new();
     }
@@ -375,6 +391,11 @@ pub(super) async fn rotate_psiphon() -> Value {
         return json!({ "ok": false, "message": "The Psiphon app picks its own exit: change the region in the app to get a new IP." });
     }
     let region = next_region(&previous);
+    if !region.is_empty()
+        && let Ok(mut g) = st().lock()
+    {
+        g.psiphon_tried.insert(region.clone());
+    }
     // A running core answers the already-active shortcut with its old address, so rotation has to
     // put it down before asking for another region.
     stop_psiphon().await;

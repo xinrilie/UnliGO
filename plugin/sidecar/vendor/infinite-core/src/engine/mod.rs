@@ -55,6 +55,9 @@ const LANTERN_HTTP: u16 = 18122;
 const LANTERN_SOCKS: u16 = 18123;
 const BURNED_MAX: usize = 200;
 const BURNED_FORGET_MS: f64 = 24.0 * 60.0 * 60.0 * 1000.0;
+const LIMITED_IP_MAX: usize = 500;
+const LIMITED_IP_TTL_BASE_MS: f64 = 30.0 * 60_000.0;
+const LIMITED_IP_TTL_MAX_MS: f64 = 24.0 * 60.0 * 60.0 * 1000.0;
 const LOCK_TTL_MS: f64 = 5.0 * 60_000.0;
 const TRACE: &str = "https://www.cloudflare.com/cdn-cgi/trace";
 const PROBE_MODEL: &str = "opencode/deepseek-v4.1-flash-free";
@@ -76,6 +79,12 @@ const MODES: [&str; 2] = ["WARP", "PSIPHON"];
 const LISTS: [&str; 0] = [];
 
 #[derive(Clone, Default)]
+pub(self) struct LimitedIp {
+    until: f64,
+    ttl: f64,
+}
+
+#[derive(Clone, Default)]
 pub(self) struct Saved {
     mode: String,
     proxy: Option<String>,
@@ -89,6 +98,8 @@ pub(self) struct Saved {
     socks: String,
     burned: Vec<String>,
     burned_at: f64,
+    /// Exit IPs that answered "limit", with a doubling TTL so a fresh hunt skips them.
+    limited_ips: HashMap<String, LimitedIp>,
     /// Opt-in WARP hardening: MTU/keepalive, wider endpoint pool, per-endpoint check, handshake timings.
     warp_stable: bool,
     /// Retry IP rotation indefinitely until a clean exit answers (stopped explicitly by user).
@@ -141,6 +152,7 @@ pub(self) struct State {
     last_vpn: HashMap<String, String>,
     tor_child: Option<Child>,
     psiphon_child: Option<Child>,
+    psiphon_tried: HashSet<String>,
     lantern_child: Option<Child>,
     sidecar_url: Option<String>,
     sidecar_password: Option<String>,
@@ -315,6 +327,20 @@ pub(self) fn load_saved() -> Saved {
                 })
                 .unwrap_or_default(),
             burned_at: raw["burnedAt"].as_f64().unwrap_or(0.0),
+            // Keep expired entries loaded so their TTL can double if the address turns up
+            // limited again; only active checks ignore them.
+            limited_ips: raw["limitedIps"]
+                .as_object()
+                .map(|m| {
+                    m.iter()
+                        .filter_map(|(ip, v)| {
+                            let until = v["until"].as_f64()?;
+                            let ttl = v["ttl"].as_f64().unwrap_or(LIMITED_IP_TTL_BASE_MS);
+                            Some((ip.clone(), LimitedIp { until, ttl }))
+                        })
+                        .collect()
+                })
+                .unwrap_or_default(),
             warp_stable: raw["warpStable"].as_bool().unwrap_or(false),
             fail_closed: raw["failClosed"].as_bool().unwrap_or(false),
             chain_proxies_via_warp: raw["chainProxiesViaWarp"].as_bool().unwrap_or(false),
@@ -344,6 +370,11 @@ pub(self) fn save_saved(s: &Saved) -> Result<(), String> {
     if let Some(p) = path.parent() {
         std::fs::create_dir_all(p).map_err(|e| format!("could not create {}: {e}", p.display()))?;
     }
+    let limited_ips: Map<String, Value> = s
+        .limited_ips
+        .iter()
+        .map(|(ip, e)| (ip.clone(), serde_json::json!({ "until": e.until, "ttl": e.ttl })))
+        .collect();
     let obj = serde_json::json!({
         "mode": s.mode,
         "proxy": s.proxy,
@@ -357,6 +388,7 @@ pub(self) fn save_saved(s: &Saved) -> Result<(), String> {
         "socks": s.socks,
         "burned": s.burned,
         "burnedAt": s.burned_at,
+        "limitedIps": Value::Object(limited_ips),
         "autoRoute": s.auto_route,
         "urnProxy": s.urn_proxy,
         "urnClient": s.urn_client,
@@ -464,6 +496,71 @@ pub(self) fn burn_ip(ip: Option<&str>) {
             s.burned.drain(..drop_n);
         }
     });
+}
+
+fn limited_entry_active(until: f64, now: f64) -> bool {
+    until > now
+}
+
+/// First mark: 30 minutes. Seen limited again after expiry: double, capped at 24 hours.
+fn next_limited_ttl(previous_ttl: Option<f64>) -> f64 {
+    match previous_ttl {
+        Some(prev) => (prev * 2.0).clamp(LIMITED_IP_TTL_BASE_MS, LIMITED_IP_TTL_MAX_MS),
+        None => LIMITED_IP_TTL_BASE_MS,
+    }
+}
+
+pub(self) fn limited_ip_active(ip: &str) -> bool {
+    !ip.is_empty()
+        && load_saved()
+            .limited_ips
+            .get(ip)
+            .is_some_and(|e| limited_entry_active(e.until, now_ms()))
+}
+
+/// Remembers an exit that answered "limit". First time 30 minutes; if the same IP is found
+/// limited again after its TTL expired, the TTL doubles up to 24 hours.
+pub(self) fn mark_ip_limited(ip: Option<&str>) {
+    let Some(ip) = ip.filter(|s| !s.is_empty()) else {
+        return;
+    };
+    update_saved(|s| {
+        let now = now_ms();
+        if s.limited_ips.get(ip).is_some_and(|e| e.until > now) {
+            return;
+        }
+        let ttl = next_limited_ttl(s.limited_ips.get(ip).map(|prev| prev.ttl));
+        s.limited_ips.insert(ip.to_string(), LimitedIp { until: now + ttl, ttl });
+        s.limited_ips.retain(|_, e| e.until > now);
+        if s.limited_ips.len() > LIMITED_IP_MAX {
+            let mut by_until: Vec<(String, f64)> = s
+                .limited_ips
+                .iter()
+                .map(|(k, v)| (k.clone(), v.until))
+                .collect();
+            by_until.sort_by(|a, b| a.1.partial_cmp(&b.1).unwrap_or(std::cmp::Ordering::Equal));
+            for (k, _) in by_until.into_iter().take(s.limited_ips.len() - LIMITED_IP_MAX) {
+                s.limited_ips.remove(&k);
+            }
+        }
+    });
+}
+
+pub(self) fn clear_ip_limited(ip: &str) {
+    if ip.is_empty() {
+        return;
+    }
+    if load_saved().limited_ips.contains_key(ip) {
+        update_saved(|s| {
+            s.limited_ips.remove(ip);
+        });
+    }
+}
+
+pub(self) fn clear_psiphon_tried() {
+    if let Ok(mut g) = st().lock() {
+        g.psiphon_tried.clear();
+    }
 }
 
 fn from_colons(text: &str) -> String {
@@ -765,6 +862,7 @@ pub async fn clear_burned() -> Result<Value, String> {
     update_saved(|s| {
         s.burned.clear();
         s.burned_at = 0.0;
+        s.limited_ips.clear();
     });
     Ok(
         serde_json::json!({ "ok": true, "message": "Used IPs forgotten; they can be handed out again." }),
@@ -2342,6 +2440,14 @@ pub(crate) async fn rotate_until_answer_from(
     if state == "stopped" || rotation_cancelled(cancel_at) {
         return Ok(stopped_value(load_saved().mode));
     }
+    if state == "limit" {
+        mark_ip_limited(net["ip"].as_str());
+    } else if state == "ok" {
+        clear_ip_limited(net["ip"].as_str().unwrap_or(""));
+        if load_saved().mode == "PSIPHON" {
+            clear_psiphon_tried();
+        }
+    }
     let mut tries = base + 1;
     // Rotations or probes that failed in a row. Under Auto, two of them hand over to the next route
     // instead of spending every attempt on a route that is down.
@@ -2358,6 +2464,7 @@ pub(crate) async fn rotate_until_answer_from(
         bad_ips.insert(ip.to_string());
     }
     let mut same_ip_streak = 0_i64;
+    let mut psiphon_exits_since_warp_check = 0_i64;
     // Every attempt the person set is used: a rotation that fails or an address that cannot be
     // tested is one spent attempt, not the end of the search.
     while state != "ok" && (load_saved().rotate_forever || tries < last_try) {
@@ -2392,6 +2499,33 @@ pub(crate) async fn rotate_until_answer_from(
         // searched. Only an unlimited loop hands over early, and even then the hand-off below is
         // the single place that changes route -- calling auto_next from inside the loop used to
         // cancel the rotation it was running in.
+        if forever
+            && load_saved().auto_route
+            && load_saved().mode == "PSIPHON"
+            && psiphon_exits_since_warp_check >= budget
+        {
+            psiphon_exits_since_warp_check = 0;
+            if let Some(v) = recheck_warp_after_psiphon(
+                &command,
+                probe_model.as_deref(),
+                stop_generation(),
+                Some(cancel_at),
+                tries,
+                budget,
+            )
+            .await
+            {
+                if v["ok"].as_bool() == Some(true)
+                    || v["superseded"].as_bool() == Some(true)
+                    || v["stopped"].as_bool() == Some(true)
+                {
+                    return Ok(v);
+                }
+            }
+            if rotation_cancelled(cancel_at) {
+                return Ok(stopped_value(load_saved().mode));
+            }
+        }
         // In until-success mode WARP hands over to Psiphon once it looks spent, but Psiphon keeps
         // searching its cleaner exits instead of bouncing back to a blocked WARP.
         if forever
@@ -2416,6 +2550,7 @@ pub(crate) async fn rotate_until_answer_from(
             format!("{prev_note}Changing {mode_lbl} IP — {}…", attempt_label(next_try, budget, forever)),
             None,
         );
+        let mode_for_attempt = load_saved().mode;
         let again = {
             let _guard = switch_lock().lock().await;
             let current = load_saved().mode;
@@ -2435,6 +2570,9 @@ pub(crate) async fn rotate_until_answer_from(
             return Ok(stopped_value(load_saved().mode));
         }
         tries += 1;
+        if mode_for_attempt == "PSIPHON" {
+            psiphon_exits_since_warp_check += 1;
+        }
         if again["ok"].as_bool() != Some(true) {
             if again["rateLimited"].as_bool() == Some(true) {
                 net = again;
@@ -2460,11 +2598,17 @@ pub(crate) async fn rotate_until_answer_from(
         }
         net = again;
         let ip_s = net["ip"].as_str().map(ToOwned::to_owned);
-        let repeated_bad_ip = ip_s.as_deref().is_some_and(|ip| bad_ips.contains(ip));
-        if repeated_bad_ip {
+        let same_local_ip = ip_s.as_deref().is_some_and(|ip| bad_ips.contains(ip));
+        let known_limited_ip = ip_s.as_deref().is_some_and(limited_ip_active);
+        if same_local_ip || known_limited_ip {
             let ip_label = ip_s.as_deref().unwrap_or("unknown");
             let saved_mode = load_saved().mode;
             let mode_lbl = probe::mode_label(&saved_mode);
+            let why = if same_local_ip {
+                "same address"
+            } else {
+                "known-limited address"
+            };
             same_ip_streak += 1;
             fails += 1;
             emit_rotate_progress(
@@ -2472,7 +2616,7 @@ pub(crate) async fn rotate_until_answer_from(
                 budget,
                 forever,
                 format!(
-                    "{mode_lbl} returned the same address {ip_label}; skipping the repeat probe — {}…",
+                    "{mode_lbl} returned the {why} {ip_label}; skipping the probe — {}…",
                     attempt_label(tries, budget, forever)
                 ),
                 ip_s.clone(),
@@ -2505,9 +2649,17 @@ pub(crate) async fn rotate_until_answer_from(
             return Ok(stopped_value(load_saved().mode));
         }
         if state != "ok"
-            && let Some(ip) = ip_s
+            && let Some(ip) = ip_s.as_deref()
         {
-            bad_ips.insert(ip);
+            bad_ips.insert(ip.to_string());
+        }
+        if state == "limit" {
+            mark_ip_limited(ip_s.as_deref());
+        } else if state == "ok" {
+            clear_ip_limited(ip_s.as_deref().unwrap_or(""));
+            if load_saved().mode == "PSIPHON" {
+                clear_psiphon_tried();
+            }
         }
         if state == "failed" {
             fails += 1;
@@ -2775,6 +2927,79 @@ async fn sleep_watch_stop(dur: Duration, stop_gen: u64) -> bool {
     stop_changed(stop_gen)
 }
 
+/// After Psiphon burns a full budget of exits in Auto's until-success loop, ask WARP once
+/// whether its 429 cooldown has passed. While the cooldown is still active this makes no
+/// request; if WARP answers a clean exit the hunt ends there, otherwise Psiphon is restored.
+async fn recheck_warp_after_psiphon(
+    command: &[String],
+    probe_model: Option<&str>,
+    stop_gen: u64,
+    cancel_at: Option<u64>,
+    attempt: i64,
+    budget: i64,
+) -> Option<Value> {
+    if !load_saved().auto_route || load_saved().mode != "PSIPHON" {
+        return None;
+    }
+    if warp_registration_blocked_remaining_ms() > 0 {
+        return None;
+    }
+    if stop_changed(stop_gen) || cancel_at.is_some_and(rotation_cancelled) {
+        return None;
+    }
+    let _ = auto_status(
+        "Auto: checking WARP again after Psiphon found no clean exit…".into(),
+        None,
+        None,
+    );
+    let switched = match switch_mode_inner("WARP".into(), false).await {
+        Ok(v) => v,
+        Err(_) => Value::Null,
+    };
+    if switched["superseded"].as_bool() == Some(true) {
+        return Some(switched);
+    }
+    if switched["ok"].as_bool() == Some(true) {
+        let ip_s = switched["ip"].as_str().map(ToOwned::to_owned);
+        if !ip_s.as_deref().is_some_and(limited_ip_active) {
+            let ip_label = ip_s.as_deref().unwrap_or("new IP");
+            emit_rotate_progress(
+                attempt,
+                budget,
+                true,
+                format!("WARP answered after the 429 cooldown; testing {ip_label}…"),
+                ip_s.clone(),
+            );
+            let state = probe_state(command.to_vec(), cancel_at, probe_model).await;
+            if state == "ok" {
+                if let Some(ip) = ip_s.as_deref() {
+                    clear_ip_limited(ip);
+                }
+                clear_psiphon_tried();
+                set_auto_blocked(false);
+                let mut v = remember_result(switched);
+                v["message"] = Value::String(format!(
+                    "Auto: WARP is back and answers on {ip_label}."
+                ));
+                v["mode"] = Value::String("WARP".into());
+                return Some(v);
+            }
+            if state == "limit" {
+                mark_ip_limited(ip_s.as_deref());
+            }
+        } else if let Some(ip) = ip_s.as_deref() {
+            mark_ip_limited(Some(ip));
+        }
+    }
+    if stop_changed(stop_gen) || cancel_at.is_some_and(rotation_cancelled) {
+        return None;
+    }
+    if load_saved().mode == "WARP" {
+        let _ = switch_mode_inner("PSIPHON".into(), false).await;
+    }
+    None
+}
+
 pub(super) async fn auto_next(command: &[String], probe_model: Option<&str>) -> Option<Value> {
     let stop_gen = stop_generation();
     let start = switch_ticket();
@@ -2807,16 +3032,34 @@ pub(super) async fn auto_next(command: &[String], probe_model: Option<&str>) -> 
         let forever = load_saved().rotate_forever;
         let budget = load_saved().attempts.max(1);
         let mut tries = 1_i64;
-        let mut state = probe_state(command.to_vec(), None, probe_model).await;
         let mut net = v;
-        let mut fails = i64::from(state == "failed");
+        let mut bad_ips: HashSet<String> = HashSet::new();
+        let first_ip = net["ip"].as_str().map(ToOwned::to_owned);
+        let first_known_limited = first_ip.as_deref().is_some_and(limited_ip_active);
+        let mut state = if first_known_limited {
+            "limit".to_string()
+        } else {
+            probe_state(command.to_vec(), None, probe_model).await
+        };
+        if state == "limit" {
+            mark_ip_limited(first_ip.as_deref());
+        } else if state == "ok" {
+            clear_ip_limited(first_ip.as_deref().unwrap_or(""));
+            if load_saved().mode == "PSIPHON" {
+                clear_psiphon_tried();
+            }
+        }
+        let mut fails = if first_known_limited {
+            1
+        } else {
+            i64::from(state == "failed")
+        };
         let mut limit_streak = i64::from(state == "limit");
         let mut same_ip_streak = 0_i64;
-        let mut bad_ips: HashSet<String> = HashSet::new();
         if state != "ok"
-            && let Some(ip) = net["ip"].as_str()
+            && let Some(ip) = first_ip
         {
-            bad_ips.insert(ip.to_string());
+            bad_ips.insert(ip);
         }
         while state != "ok" {
             if cut_after(start) {
@@ -2882,8 +3125,15 @@ pub(super) async fn auto_next(command: &[String], probe_model: Option<&str>) -> 
             }
             net = rotated;
             let ip_s = net["ip"].as_str().map(ToOwned::to_owned);
-            if ip_s.as_deref().is_some_and(|ip| bad_ips.contains(ip)) {
+            let same_local_ip = ip_s.as_deref().is_some_and(|ip| bad_ips.contains(ip));
+            let known_limited_ip = ip_s.as_deref().is_some_and(limited_ip_active);
+            if same_local_ip || known_limited_ip {
                 let ip_label = ip_s.as_deref().unwrap_or("unknown");
+                let why = if same_local_ip {
+                    "same address"
+                } else {
+                    "known-limited address"
+                };
                 same_ip_streak += 1;
                 fails += 1;
                 emit_rotate_progress(
@@ -2891,7 +3141,7 @@ pub(super) async fn auto_next(command: &[String], probe_model: Option<&str>) -> 
                     budget,
                     unlimited,
                     format!(
-                        "{cur_label} returned the same address {ip_label}; skipping the repeat probe — {}…",
+                        "{cur_label} returned the {why} {ip_label}; skipping the probe — {}…",
                         attempt_label(tries, budget, unlimited)
                     ),
                     ip_s.clone(),
@@ -2914,6 +3164,14 @@ pub(super) async fn auto_next(command: &[String], probe_model: Option<&str>) -> 
             state = probe_state(command.to_vec(), None, probe_model).await;
             if stop_changed(stop_gen) {
                 return Some(stopped_value(load_saved().mode));
+            }
+            if state == "limit" {
+                mark_ip_limited(ip_s.as_deref());
+            } else if state == "ok" {
+                clear_ip_limited(ip_s.as_deref().unwrap_or(""));
+                if load_saved().mode == "PSIPHON" {
+                    clear_psiphon_tried();
+                }
             }
             if state != "ok"
                 && let Some(ip) = ip_s
@@ -3434,10 +3692,29 @@ pub async fn clean_trailing_retries(session_id: String) -> Result<Value, String>
 #[cfg(test)]
 mod tests {
     use super::{
-        PROBE_DONE_MS, SwitchPlan, burned_expired, cut_after, decide, is_session_blocked, limit_retry,
-        limit_session, lock, lock_holder, mode_port, next_switch_ticket, now_ms, parse_socks,
-        plan_switch, st, switch_ticket, take_cut_ticket, find_trailing_barren_resume_id, unlock_epoch,
+        LIMITED_IP_TTL_BASE_MS, LIMITED_IP_TTL_MAX_MS, PROBE_DONE_MS, SwitchPlan, burned_expired,
+        cut_after, decide, is_session_blocked, limit_retry, limit_session, limited_entry_active,
+        lock, lock_holder, mode_port, next_limited_ttl, next_switch_ticket, now_ms, parse_socks,
+        plan_switch, st, switch_ticket, take_cut_ticket, find_trailing_barren_resume_id,
+        unlock_epoch,
     };
+
+    #[test]
+    fn limited_ip_ttl_starts_at_thirty_minutes_and_doubles_to_a_day_cap() {
+        assert_eq!(next_limited_ttl(None), LIMITED_IP_TTL_BASE_MS);
+        let mut ttl = next_limited_ttl(None);
+        assert_eq!(ttl, 30.0 * 60_000.0);
+        for expected_minutes in [60.0, 120.0, 240.0, 480.0, 960.0] {
+            ttl = next_limited_ttl(Some(ttl));
+            assert_eq!(ttl, expected_minutes * 60_000.0);
+        }
+        // It never passes the 24 hour cap no matter how often the same IP stays limited.
+        assert_eq!(next_limited_ttl(Some(ttl)), LIMITED_IP_TTL_MAX_MS);
+        assert_eq!(next_limited_ttl(Some(LIMITED_IP_TTL_MAX_MS)), LIMITED_IP_TTL_MAX_MS);
+        assert!(limited_entry_active(1_000.0, 999.0));
+        assert!(!limited_entry_active(1_000.0, 1_000.0));
+        assert!(!limited_entry_active(1_000.0, 1_001.0));
+    }
 
     #[test]
     fn auto_hands_over_a_spent_route_to_the_next_one() {
