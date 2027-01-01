@@ -2383,6 +2383,27 @@ pub(crate) async fn rotate_until_answer_from(
     let budget = max_tries.max(1);
     // Absolute end of the budget: `base` addresses were already spent by an earlier retry.
     let last_try = base + budget;
+    // Auto prefers WARP on every limit event. When the current route is Psiphon, give WARP a
+    // fresh chance first (unless its HTTP 429 cooldown is still active); if WARP answers clean,
+    // the hunt ends there, otherwise fall through to rotating Psiphon as before.
+    if load_saved().auto_route && before == "PSIPHON" && load_saved().mode == "PSIPHON" {
+        let command = cli_command().unwrap_or_default();
+        if let Some(v) = recheck_warp_after_psiphon(
+            &command,
+            probe_model.as_deref(),
+            stop_generation(),
+            Some(cancel_at),
+            base + 1,
+            budget,
+        )
+        .await
+        {
+            return Ok(v);
+        }
+        if rotation_cancelled(cancel_at) || is_stopped() {
+            return Ok(stopped_value(load_saved().mode));
+        }
+    }
     let init_forever = load_saved().rotate_forever;
     let init_mode = if direct { "Auto" } else { probe::mode_label(&before) };
     emit_rotate_progress(
@@ -2957,7 +2978,7 @@ async fn recheck_warp_after_psiphon(
         return None;
     }
     let _ = auto_status(
-        "Auto: checking WARP again after Psiphon found no clean exit…".into(),
+        "Auto: checking WARP before rotating Psiphon…".into(),
         None,
         None,
     );
