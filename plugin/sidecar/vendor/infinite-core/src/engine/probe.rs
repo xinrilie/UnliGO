@@ -1584,17 +1584,17 @@ async fn hunt_chain(
     Ok(serde_json::json!({ "ok": false, "message": msg, "exhausted": true }))
 }
 
-/// "limit" answers in a row before the hunt stops: Auto moves on to the next route after two, a
-/// route picked by hand keeps trying fresh exits a little longer.
+/// "limit" answers in a row before the hunt stops: Auto tries several fresh WARP exits before
+/// falling back to Psiphon, a route picked by hand keeps trying fresh exits a little longer.
 pub(super) fn limit_streak_max(auto_route: bool) -> i64 {
-    if auto_route { 2 } else { 5 }
+    if auto_route { 3 } else { 5 }
 }
 
 #[cfg(test)]
 mod limit_streak_tests {
     #[test]
-    fn a_hand_picked_route_tries_longer_than_auto() {
-        assert_eq!(super::limit_streak_max(true), 2);
+    fn auto_tries_several_warp_exits_before_falling_back() {
+        assert_eq!(super::limit_streak_max(true), 3);
         assert!(super::limit_streak_max(false) > super::limit_streak_max(true));
     }
 }

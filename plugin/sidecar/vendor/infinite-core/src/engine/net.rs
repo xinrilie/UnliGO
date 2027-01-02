@@ -366,13 +366,12 @@ fn handle_gate_client(mut client: TcpStream) {
     let deadline = Instant::now() + Duration::from_millis(GATE_WAIT_MS);
     while Instant::now() < deadline {
         // NONE turns the app's routes off, not the user's own: their proxy if they have one, else
-        // direct. It is not a gap between tunnels, so nothing waits.
+        // direct. It is not a gap between tunnels, so nothing waits. Fail-closed only holds traffic
+        // while Auto has no route (and then the saved mode is kept non-NONE); an explicit NONE is
+        // the direct connection the person asked for, so it must not be blocked by that option.
         let upstream = match upstream_url() {
-            None if load_saved().mode == "NONE" => match own_proxy(|k| std::env::var(k).ok()) {
+            None if load_saved().mode == "NONE" => match none_upstream(own_proxy(|k| std::env::var(k).ok())) {
                 Some(u) => Some(u),
-                // Fail-closed: NONE must not become a direct leak either. Falling through as
-                // no-upstream makes the loop hold the request until the deadline, then 502.
-                None if load_saved().fail_closed => None,
                 None => {
                     gate_direct(client, req_head, is_connect);
                     return;
@@ -443,6 +442,11 @@ fn handle_gate_client(mut client: TcpStream) {
         return;
     }
     let _ = client.write_all(b"HTTP/1.1 502 Bad Gateway\r\nContent-Length: 0\r\n\r\n");
+}
+
+/// Where an explicit NONE sends the gate: the user's own proxy when they have one, otherwise direct.
+fn none_upstream(own: Option<String>) -> Option<String> {
+    own
 }
 
 /// The user's own http proxy from the app's environment, if any. One of the app's own ports (an
@@ -982,6 +986,9 @@ mod tests {
         assert_eq!(own_proxy(env(&[("ALL_PROXY", "socks5://127.0.0.1:1080")])), None);
         assert_eq!(own_proxy(env(&[("HTTPS_PROXY", " ")])), None);
         assert_eq!(own_proxy(env(&[])), None);
+        // Explicit NONE without the user's own proxy always takes the direct path; fail-closed
+        // only blocks Auto when it has no route, never a direct choice the person made.
+        assert_eq!(super::none_upstream(None), None);
     }
 
     #[test]

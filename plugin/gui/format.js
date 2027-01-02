@@ -92,8 +92,15 @@ function statusSummary(status, look) {
     if (!status) return { dot: "status-danger", text: "Sidecar offline" };
     const busy = !!status.rotating || !!status.recovering;
     const mode = status.mode || "NONE";
-    const active = status.active && status.active !== mode ? ` / ${modeLabel(status.active)}` : "";
-    const modeText = mode === "AUTO" ? `Auto / ${modeLabel(status.active || "WARP")}` : modeLabel(mode);
+    const isAuto = mode === "AUTO";
+    // Auto keeps the active route in `active`; direct-armed Auto has no tunnel yet and reports
+    // active=NONE, so show it as plain Auto with the Direct state instead of "Auto / None".
+    const active = !isAuto && status.active && status.active !== mode ? ` / ${modeLabel(status.active)}` : "";
+    const modeText = isAuto
+      ? status.active === "NONE"
+        ? "Auto"
+        : `Auto / ${modeLabel(status.active || "WARP")}`
+      : modeLabel(mode);
     const direct = mode === "NONE" || status.active === "NONE";
     const blocked = !!status.blocked;
     // A saved route with a local proxy URL but no verified exit is not connected: the bug report

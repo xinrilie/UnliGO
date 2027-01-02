@@ -77,6 +77,15 @@ async fn async_main() {
 
     engine_http::host_paths_from_env();
     sync_sidecar_from_service_json();
+    // Arm Auto's direct startup before the control API answers, so the first status/env read
+    // never sees the previous session's tunnel mode as active.
+    let auto_route = infinite_core::engine::get_options()
+        .ok()
+        .and_then(|o| o["autoRoute"].as_bool())
+        .unwrap_or(false);
+    if auto_route {
+        let _ = infinite_core::engine::set_mode("NONE".into()).await;
+    }
     infinite_core::agents_md::start_refresh();
 
     // Clean any leftover probe sessions once the host URL is wired.

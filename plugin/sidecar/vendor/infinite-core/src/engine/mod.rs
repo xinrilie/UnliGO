@@ -1207,22 +1207,15 @@ pub async fn prepare_mode() -> Result<Value, String> {
     let stop_gen = stop_generation();
     let saved = load_saved();
     let mode = saved.mode.clone();
-    ensure_proxy_gate_for_mode(&mode);
-    // Auto keeps its last route in `mode`. Resuming only that one used to leave Auto stuck on a
-    // dead WARP after a restart instead of falling through to the rest of AUTO_ORDER.
-    if saved.auto_route
-        && let Some(preferred) = AUTO_ORDER.iter().copied().find(|m| *m == mode)
-    {
-        let _ = auto_status(
-            format!("Auto: checking {}…", probe::mode_label(preferred)),
-            None,
-            None,
-        );
-        tokio::spawn(async move {
-            auto_at_startup(stop_gen, Some(preferred.to_string())).await;
-        });
-        return Ok(js::undefined());
+    // Auto opens direct on the laptop IP instead of dialing a tunnel at startup. Keep Auto armed,
+    // but wait for a real free-limit event before picking WARP or Psiphon.
+    if saved.auto_route {
+        return arm_auto_direct(
+            "Auto: direct connection on startup; a free limit will pick a route.",
+        )
+        .await;
     }
+    ensure_proxy_gate_for_mode(&mode);
     if mode == "TOR" {
         let _ = auto_status("starting Tor…".into(), None, None);
         tokio::spawn(async move {
@@ -2338,11 +2331,10 @@ fn stopped_value(mode: String) -> Value {
     })
 }
 
-/// Under Auto, a route that fails twice or answers "limit" on two fresh exits is spent: Auto moves
-/// on to the next route instead of spending the rest of the attempts on the same one. A route
-/// picked by hand has nowhere to move to, so it keeps its whole budget.
-fn route_is_spent(fails: i64, limit_streak: i64, auto_route: bool) -> bool {
-    auto_route && (fails >= 2 || limit_streak >= probe::limit_streak_max(auto_route))
+/// Under Auto, WARP gets the configured attempt budget on fresh exits before it hands over to
+/// Psiphon. A route picked by hand has nowhere to move to, so it keeps its whole budget.
+fn route_is_spent(warp_tries: i64, budget: i64, auto_route: bool) -> bool {
+    auto_route && warp_tries >= budget.max(1)
 }
 
 /// Rotates until the free model really answers on the new address. This is what makes "the limit
@@ -2479,12 +2471,6 @@ pub(crate) async fn rotate_until_answer_from(
         }
     }
     let mut tries = base + 1;
-    // Rotations or probes that failed in a row. Under Auto, two of them hand over to the next route
-    // instead of spending every attempt on a route that is down.
-    let mut fails = i64::from(state == "failed");
-    // A route that keeps answering "limit" on fresh exits is spent, not unlucky. Under Auto it
-    // hands over to the next route instead of spending every attempt on the same one.
-    let mut limit_streak = i64::from(state == "limit");
     // Exit addresses this hunt already saw answer "limit" or fail the probe. Rotating WARP can
     // hand back the very same Cloudflare address; probing it again only burns time.
     let mut bad_ips: HashSet<String> = HashSet::new();
@@ -2503,6 +2489,15 @@ pub(crate) async fn rotate_until_answer_from(
         }
         touch_lock();
         let forever = load_saved().rotate_forever;
+        // In until-success mode WARP keeps trying fresh exits until it hits Cloudflare's HTTP 429
+        // cooldown or spends the configured attempt budget, then hands over to Psiphon. Psiphon
+        // keeps searching its cleaner exits instead of bouncing back to a blocked WARP.
+        if forever
+            && load_saved().mode != "PSIPHON"
+            && route_is_spent(tries - base, budget, load_saved().auto_route)
+        {
+            break;
+        }
         let next_try = tries + 1;
         if forever && tries >= last_try {
             let limited = state == "limit";
@@ -2555,14 +2550,6 @@ pub(crate) async fn rotate_until_answer_from(
             if rotation_cancelled(cancel_at) {
                 return Ok(stopped_value(load_saved().mode));
             }
-        }
-        // In until-success mode WARP hands over to Psiphon once it looks spent, but Psiphon keeps
-        // searching its cleaner exits instead of bouncing back to a blocked WARP.
-        if forever
-            && route_is_spent(fails, limit_streak, load_saved().auto_route)
-            && load_saved().mode != "PSIPHON"
-        {
-            break;
         }
         let cur_mode = load_saved().mode;
         let mode_lbl = probe::mode_label(&cur_mode);
@@ -2620,7 +2607,6 @@ pub(crate) async fn rotate_until_answer_from(
                 net["tries"] = Value::from(tries as u64);
                 return Ok(net);
             }
-            fails += 1;
             if cancellable_sleep(Duration::from_secs(1), Some(cancel_at)).await {
                 return Ok(stopped_value(load_saved().mode));
             }
@@ -2640,7 +2626,6 @@ pub(crate) async fn rotate_until_answer_from(
                 "known-limited address"
             };
             same_ip_streak += 1;
-            fails += 1;
             emit_rotate_progress(
                 tries,
                 budget,
@@ -2651,7 +2636,7 @@ pub(crate) async fn rotate_until_answer_from(
                 ),
                 ip_s.clone(),
             );
-            if load_saved().auto_route && same_ip_streak >= 2 {
+            if load_saved().auto_route && load_saved().mode != "WARP" && same_ip_streak >= 2 {
                 state = "failed".to_string();
                 break;
             }
@@ -2691,15 +2676,11 @@ pub(crate) async fn rotate_until_answer_from(
                 clear_psiphon_tried();
             }
         }
-        if state == "failed" {
-            fails += 1;
-            if cancellable_sleep(Duration::from_secs(1), Some(cancel_at)).await {
-                return Ok(stopped_value(load_saved().mode));
-            }
-        } else {
-            fails = 0;
+        if state == "failed"
+            && cancellable_sleep(Duration::from_secs(1), Some(cancel_at)).await
+        {
+            return Ok(stopped_value(load_saved().mode));
         }
-        limit_streak = if state == "limit" { limit_streak + 1 } else { 0 };
     }
     if rotation_cancelled(cancel_at) {
         return Ok(stopped_value(load_saved().mode));
@@ -2831,6 +2812,36 @@ async fn auto_at_startup(stop_gen: u64, preferred: Option<String>) {
     let _ = unlock_epoch(epoch);
 }
 
+/// Puts Auto on the laptop's direct connection and keeps Auto armed for the next real free-limit
+/// event. Picking Auto must not dial or rotate a tunnel immediately: it saves NONE while preserving
+/// `auto_route` and `rotate_forever`, tears down any previous route, and learns the direct IP.
+async fn arm_auto_direct(message: &str) -> Result<Value, String> {
+    let previous = load_saved().mode;
+    cancel_rotation();
+    set_auto_blocked(false);
+    set_auto_route(true)?;
+    set_mode("NONE".into()).await?;
+    if previous != "NONE" {
+        let _ = leave_mode(previous, "NONE".into()).await;
+    }
+    disconnect_tunnels().await;
+    ensure_proxy_gate_for_mode("NONE");
+    let _ = auto_status(message.to_string(), None, None);
+    tokio::spawn(async {
+        let _ = check_ip().await;
+    });
+    Ok(serde_json::json!({
+        "ok": true,
+        "mode": "NONE",
+        "message": message,
+    }))
+}
+
+/// Explicitly selecting Auto uses the current direct IP first; only a real limit event rotates.
+pub async fn enter_auto_direct() -> Result<Value, String> {
+    arm_auto_direct("Auto: direct connection; a free limit will pick a route.").await
+}
+
 /// "Auto": the first route of `AUTO_ORDER` that connects, and Direct when none does — unless
 /// fail-closed is on, in which case no route also means no egress at all.
 pub async fn auto_connect() -> Result<Value, String> {
@@ -2957,9 +2968,19 @@ async fn sleep_watch_stop(dur: Duration, stop_gen: u64) -> bool {
     stop_changed(stop_gen)
 }
 
-/// After Psiphon burns a full budget of exits in Auto's until-success loop, ask WARP once
-/// whether its 429 cooldown has passed. While the cooldown is still active this makes no
-/// request; if WARP answers a clean exit the hunt ends there, otherwise Psiphon is restored.
+async fn restore_psiphon_after_warp_recheck(stop_gen: u64, cancel_at: Option<u64>) {
+    if stop_changed(stop_gen) || cancel_at.is_some_and(rotation_cancelled) {
+        return;
+    }
+    if load_saved().mode == "WARP" {
+        let _ = switch_mode_inner("PSIPHON".into(), false).await;
+    }
+}
+
+/// After Psiphon burns a full budget of exits in Auto's until-success loop, give WARP one more
+/// chance before rotating Psiphon again. While Cloudflare's 429 cooldown is active this makes no
+/// request; otherwise it tries up to the configured attempt budget on fresh WARP registrations
+/// and exits, stops on a clean exit or HTTP 429, and restores Psiphon when WARP still has none.
 async fn recheck_warp_after_psiphon(
     command: &[String],
     probe_model: Option<&str>,
@@ -2977,6 +2998,7 @@ async fn recheck_warp_after_psiphon(
     if stop_changed(stop_gen) || cancel_at.is_some_and(rotation_cancelled) {
         return None;
     }
+    let cap = budget.max(1);
     let _ = auto_status(
         "Auto: checking WARP before rotating Psiphon…".into(),
         None,
@@ -2989,18 +3011,41 @@ async fn recheck_warp_after_psiphon(
     if switched["superseded"].as_bool() == Some(true) {
         return Some(switched);
     }
+    if stop_changed(stop_gen) || cancel_at.is_some_and(rotation_cancelled) {
+        return None;
+    }
+    if switched["rateLimited"].as_bool() == Some(true)
+        || (switched["ok"].as_bool() != Some(true) && warp_registration_blocked())
+    {
+        restore_psiphon_after_warp_recheck(stop_gen, cancel_at).await;
+        return None;
+    }
+    let mut attempts = 0_i64;
+    let mut bad_ips: HashSet<String> = HashSet::new();
     if switched["ok"].as_bool() == Some(true) {
+        attempts = 1;
         let ip_s = switched["ip"].as_str().map(ToOwned::to_owned);
-        if !ip_s.as_deref().is_some_and(limited_ip_active) {
+        let already_limited = ip_s.as_deref().is_some_and(limited_ip_active);
+        if already_limited {
+            if let Some(ip) = ip_s {
+                bad_ips.insert(ip);
+            }
+        } else {
             let ip_label = ip_s.as_deref().unwrap_or("new IP");
             emit_rotate_progress(
-                attempt,
+                attempt.max(1),
                 budget,
                 true,
                 format!("WARP answered after the 429 cooldown; testing {ip_label}…"),
                 ip_s.clone(),
             );
             let state = probe_state(command.to_vec(), cancel_at, probe_model).await;
+            if stop_changed(stop_gen) || cancel_at.is_some_and(rotation_cancelled) {
+                return None;
+            }
+            if state == "stopped" {
+                return Some(stopped_value(load_saved().mode));
+            }
             if state == "ok" {
                 if let Some(ip) = ip_s.as_deref() {
                     clear_ip_limited(ip);
@@ -3014,19 +3059,117 @@ async fn recheck_warp_after_psiphon(
                 v["mode"] = Value::String("WARP".into());
                 return Some(v);
             }
-            if state == "limit" {
-                mark_ip_limited(ip_s.as_deref());
+            if let Some(ip) = ip_s.as_deref() {
+                bad_ips.insert(ip.to_string());
+                if state == "limit" {
+                    mark_ip_limited(Some(ip));
+                }
             }
-        } else if let Some(ip) = ip_s.as_deref() {
-            mark_ip_limited(Some(ip));
+        }
+    }
+    while attempts < cap {
+        if stop_changed(stop_gen) || cancel_at.is_some_and(rotation_cancelled) {
+            return None;
+        }
+        let shown = attempt.saturating_add(attempts).max(1);
+        emit_rotate_progress(
+            shown,
+            budget,
+            true,
+            format!(
+                "Auto: checking WARP with a fresh registration (try {}/{cap})…",
+                attempts + 1
+            ),
+            None,
+        );
+        let rotated = {
+            let _guard = switch_lock().lock().await;
+            if load_saved().mode != "WARP" {
+                return None;
+            }
+            match rotate_cancellable("WARP".into(), cancel_at).await {
+                Ok(v) => remember_result(v),
+                Err(_) => Value::Null,
+            }
+        };
+        if stop_changed(stop_gen) || cancel_at.is_some_and(rotation_cancelled) {
+            return None;
+        }
+        attempts += 1;
+        if rotated["stopped"].as_bool() == Some(true) {
+            return Some(stopped_value(load_saved().mode));
+        }
+        if rotated["rateLimited"].as_bool() == Some(true) || warp_registration_blocked() {
+            restore_psiphon_after_warp_recheck(stop_gen, cancel_at).await;
+            return None;
+        }
+        if rotated["ok"].as_bool() != Some(true) {
+            if cancellable_sleep(Duration::from_secs(1), cancel_at).await {
+                return None;
+            }
+            continue;
+        }
+        let ip_s = rotated["ip"].as_str().map(ToOwned::to_owned);
+        if ip_s.as_deref().is_some_and(|ip| {
+            bad_ips.contains(ip) || limited_ip_active(ip)
+        }) {
+            if let Some(ip) = ip_s {
+                bad_ips.insert(ip);
+            }
+            if cancellable_sleep(Duration::from_millis(500), cancel_at).await {
+                return None;
+            }
+            continue;
+        }
+        let ip_label = ip_s.as_deref().unwrap_or("new IP");
+        emit_rotate_progress(
+            shown,
+            budget,
+            true,
+            format!("Auto: testing WARP {ip_label}…"),
+            ip_s.clone(),
+        );
+        let state = probe_state(command.to_vec(), cancel_at, probe_model).await;
+        if stop_changed(stop_gen) || cancel_at.is_some_and(rotation_cancelled) {
+            return None;
+        }
+        if state == "stopped" {
+            return Some(stopped_value(load_saved().mode));
+        }
+        if state == "ok" {
+            if let Some(ip) = ip_s.as_deref() {
+                clear_ip_limited(ip);
+            }
+            clear_psiphon_tried();
+            set_auto_blocked(false);
+            let mut v = remember_result(rotated);
+            v["message"] = Value::String(format!(
+                "Auto: WARP is back and answers on {ip_label}."
+            ));
+            v["mode"] = Value::String("WARP".into());
+            return Some(v);
+        }
+        if let Some(ip) = ip_s.as_deref() {
+            bad_ips.insert(ip.to_string());
+            if state == "limit" {
+                mark_ip_limited(Some(ip));
+            }
+        }
+        if state == "failed"
+            && cancellable_sleep(Duration::from_secs(1), cancel_at).await
+        {
+            return None;
         }
     }
     if stop_changed(stop_gen) || cancel_at.is_some_and(rotation_cancelled) {
         return None;
     }
-    if load_saved().mode == "WARP" {
-        let _ = switch_mode_inner("PSIPHON".into(), false).await;
-    }
+    restore_psiphon_after_warp_recheck(stop_gen, cancel_at).await;
+    let _ = auto_status(
+        "Auto: WARP did not find a clean exit; continuing with Psiphon.".into(),
+        None,
+        None,
+    );
     None
 }
 
@@ -3079,12 +3222,6 @@ pub(super) async fn auto_next(command: &[String], probe_model: Option<&str>) -> 
                 clear_psiphon_tried();
             }
         }
-        let mut fails = if first_known_limited {
-            1
-        } else {
-            i64::from(state == "failed")
-        };
-        let mut limit_streak = i64::from(state == "limit");
         let mut same_ip_streak = 0_i64;
         if state != "ok"
             && let Some(ip) = first_ip
@@ -3102,13 +3239,10 @@ pub(super) async fn auto_next(command: &[String], probe_model: Option<&str>) -> 
             if mode_now.is_empty() || mode_now == "NONE" {
                 break;
             }
-            // Only Psiphon under until-success keeps searching without a cap. WARP hands over
-            // again once it proves spent, so a blocked WARP cannot spin forever here.
+            // Only Psiphon under until-success keeps searching without a cap. WARP gets the
+            // configured attempt budget on fresh exits before it hands over again.
             let unlimited = forever && mode_now == "PSIPHON";
-            let route_spent = forever
-                && mode_now == "WARP"
-                && (fails >= 2 || limit_streak >= 2 || same_ip_streak >= 2);
-            if !unlimited && (tries >= budget || route_spent) {
+            if !unlimited && tries >= budget {
                 break;
             }
             let cur_label = probe::mode_label(&mode_now);
@@ -3141,8 +3275,10 @@ pub(super) async fn auto_next(command: &[String], probe_model: Option<&str>) -> 
                 return Some(stopped_value(load_saved().mode));
             }
             if rotated["ok"].as_bool() != Some(true) {
-                fails += 1;
                 state = "failed".to_string();
+                if rotated["rateLimited"].as_bool() == Some(true) && mode_now == "WARP" {
+                    break;
+                }
                 let pause = if forever {
                     forever_pause_for((tries - budget).max(0), false)
                 } else {
@@ -3165,7 +3301,6 @@ pub(super) async fn auto_next(command: &[String], probe_model: Option<&str>) -> 
                     "known-limited address"
                 };
                 same_ip_streak += 1;
-                fails += 1;
                 emit_rotate_progress(
                     tries,
                     budget,
@@ -3176,10 +3311,6 @@ pub(super) async fn auto_next(command: &[String], probe_model: Option<&str>) -> 
                     ),
                     ip_s.clone(),
                 );
-                if forever && mode_now == "WARP" && same_ip_streak >= 2 {
-                    state = "failed".to_string();
-                    break;
-                }
                 let pause = if forever {
                     forever_pause_for(same_ip_streak - 1, false)
                 } else {
@@ -3208,12 +3339,6 @@ pub(super) async fn auto_next(command: &[String], probe_model: Option<&str>) -> 
             {
                 bad_ips.insert(ip);
             }
-            if state == "failed" {
-                fails += 1;
-            } else {
-                fails = 0;
-            }
-            limit_streak = if state == "limit" { limit_streak + 1 } else { 0 };
             if state != "ok" {
                 let pause = if forever {
                     forever_pause_for((tries - budget).max(0), state == "limit")
@@ -3748,10 +3873,10 @@ mod tests {
 
     #[test]
     fn auto_hands_over_a_spent_route_to_the_next_one() {
-        assert!(!super::route_is_spent(0, 0, true));
-        assert!(!super::route_is_spent(1, 1, true));
-        assert!(super::route_is_spent(2, 0, true), "two failed rotations");
-        assert!(super::route_is_spent(0, 2, true), "two fresh exits still limited");
+        assert!(!super::route_is_spent(0, 3, true));
+        assert!(!super::route_is_spent(2, 3, true));
+        assert!(super::route_is_spent(3, 3, true), "attempt budget spent on WARP");
+        assert!(super::route_is_spent(9, 3, true));
         // A route picked by hand has nowhere to move on to: it keeps the attempts it was given.
         assert!(!super::route_is_spent(0, 5, false));
         assert!(!super::route_is_spent(9, 9, false));

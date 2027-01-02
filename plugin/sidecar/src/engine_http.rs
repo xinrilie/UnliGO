@@ -563,8 +563,9 @@ async fn status(state: &State) -> Value {
     let blocked = eng::auto_blocked();
     let burned = options["burned"].as_u64().unwrap_or(0);
     // NONE has no exit route to rotate, so a recovery flag still winding down from the left mode
-    // must not be reported as active.
-    let recovering = route != "NONE" && eng::is_recovering();
+    // must not be reported as active. Armed Auto on NONE is the exception: a limit event there
+    // picks WARP or Psiphon, so keep reporting the recovery while it chooses a route.
+    let recovering = (route != "NONE" || auto_route) && eng::is_recovering();
     let rotating = eng::is_rotating();
     // The slot keeps the last attempt number after a rotation ends. Report it only while something
     // is running or waiting, or the pill freezes on a stale "1/?".
@@ -826,10 +827,7 @@ pub async fn dispatch(
             eng::clear_stop();
             if mode == "AUTO" {
                 eng::cancel_rotation();
-                if let Err(e) = eng::set_auto_route(true) {
-                    return err(e);
-                }
-                return match eng::auto_connect().await {
+                return match eng::enter_auto_direct().await {
                     Ok(v) => {
                         record_result("AUTO", &v);
                         ok(clean(v))

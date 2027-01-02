@@ -712,8 +712,14 @@ async fn connect_builtin(force_new: bool, cancel_at: Option<u64>) -> (Value, Opt
                 g.warp_tunnel = false;
             }
             let stopped = e == "Stopped." || super::is_cancelled(cancel_at);
+            let rate_limited = registration_blocked() && !stopped;
             return (
-                serde_json::json!({ "ok": false, "stopped": stopped, "message": e }),
+                serde_json::json!({
+                    "ok": false,
+                    "stopped": stopped,
+                    "rateLimited": rate_limited,
+                    "message": e,
+                }),
                 None,
             );
         }

@@ -452,22 +452,22 @@ fn snapshot_limit_retry_sessions() -> HashSet<String> {
         .clone()
 }
 
-/// Whether automatic limit recovery has a route to rotate: `NONE` has no exit to change, and
-/// `auto` off means the person does not want background rotations.
-fn route_available_for(auto: bool, mode: &str) -> bool {
-    auto && !mode.is_empty() && mode != "NONE"
+/// Whether automatic limit recovery has a route to rotate: `NONE` has no exit to change, unless
+/// Auto is armed on startup direct and a limit event should pick WARP or Psiphon. `auto` off means
+/// the person does not want background rotations.
+fn route_available_for(auto: bool, auto_route: bool, mode: &str) -> bool {
+    auto && !mode.is_empty() && (mode != "NONE" || auto_route)
 }
 
 fn rotation_route_available() -> bool {
-    let auto = get_options()
-        .ok()
-        .and_then(|v| v["auto"].as_bool())
-        .unwrap_or(true);
+    let opts = get_options().unwrap_or(Value::Null);
+    let auto = opts["auto"].as_bool().unwrap_or(true);
+    let auto_route = opts["autoRoute"].as_bool().unwrap_or(false);
     let mode = get_mode()
         .ok()
         .and_then(|v| v.as_str().map(ToOwned::to_owned))
         .unwrap_or_default();
-    route_available_for(auto, &mode)
+    route_available_for(auto, auto_route, &mode)
 }
 
 /// Emits an empty status event when no rotation or recovery is active, so a cancelled wait cannot
@@ -897,7 +897,7 @@ pub fn start_background_watch(
                                     let warp_blocked = mode == "WARP"
                                         && !auto_route
                                         && super::engine::warp_registration_blocked();
-                                    route_available_for(auto, &mode)
+                                    route_available_for(auto, auto_route, &mode)
                                         && !stop_changed(stop_gen)
                                         && !locked
                                         && !cooling
@@ -1265,7 +1265,11 @@ async fn await_rotation_turn(
                 .ok()
                 .and_then(|v| v.as_str().map(ToOwned::to_owned))
                 .unwrap_or_default();
-            if !route_available_for(opts["auto"].as_bool() == Some(true), &mode) {
+            if !route_available_for(
+                opts["auto"].as_bool() == Some(true),
+                opts["autoRoute"].as_bool() == Some(true),
+                &mode,
+            ) {
                 return RetryStep::Stop;
             }
             if !sid.is_empty() {
@@ -1874,12 +1878,15 @@ mod tests {
     }
 
     #[test]
-    fn route_availability_excludes_none_and_auto_off() {
-        assert!(super::route_available_for(true, "WARP"));
-        assert!(super::route_available_for(true, "PSIPHON"));
-        assert!(!super::route_available_for(true, "NONE"));
-        assert!(!super::route_available_for(false, "WARP"));
-        assert!(!super::route_available_for(true, ""));
+    fn route_availability_excludes_direct_without_armed_auto_and_auto_off() {
+        assert!(super::route_available_for(true, false, "WARP"));
+        assert!(super::route_available_for(true, false, "PSIPHON"));
+        assert!(!super::route_available_for(true, false, "NONE"));
+        assert!(super::route_available_for(true, true, "NONE"));
+        assert!(super::route_available_for(true, true, "WARP"));
+        assert!(!super::route_available_for(false, true, "NONE"));
+        assert!(!super::route_available_for(false, false, "WARP"));
+        assert!(!super::route_available_for(true, true, ""));
     }
 
     #[test]

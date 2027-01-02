@@ -104,7 +104,12 @@ export function panelLines(s: StatusLite | null, totalTokens?: number, update?: 
       : []
   if (!s) return ["sidecar down", ...notice]
   const o = s.options || {}
-  const engine = s.active && s.active !== s.mode ? `/${s.mode.toLowerCase()}` : ""
+  const engine =
+    s.mode === "AUTO" && s.active && s.active !== "AUTO"
+      ? `/${s.active === "NONE" ? "direct" : s.active.toLowerCase()}`
+      : s.active && s.active !== s.mode
+        ? `/${s.active.toLowerCase()}`
+        : ""
   const lines = [
     `mode: ${s.mode}${engine}`,
     `exit: ${s.blocked ? "blocked" : s.ip || (s.active === "NONE" ? "direct" : "no exit yet")}`,
