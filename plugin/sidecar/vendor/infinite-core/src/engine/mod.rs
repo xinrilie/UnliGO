@@ -64,6 +64,14 @@ const PROBE_MODEL: &str = "opencode/deepseek-v4.1-flash-free";
 const LIMIT_ERROR: &str = "provider.free-limit";
 const LIMIT_FRESH_MS: f64 = 60_000.0;
 const RENDERER_QUIET_MS: f64 = 5_000.0;
+/// Under Auto, WARP gets a short bounded hunt on each free-limit event before Auto falls back to
+/// Psiphon: at most five fresh exits and a 90 second total budget, so a rate-limited WARP cannot
+/// spend the global attempts setting (15..50) before Psiphon gets a turn.
+const WARP_TRIES_PER_LIMIT_EVENT: i64 = 5;
+const WARP_BUDGET_MS: u64 = 90_000;
+const PROBE_TIMEOUT_MS: u64 = 45_000;
+const WARP_FULL_PROBE_TRIES: i64 = 2;
+const WARP_SHORT_PROBE_TIMEOUT_MS: u64 = 15_000;
 /// How long a finished probe stays blocked. Its own free-limit event can reach the watcher after
 /// the probe deleted the session, and queueing it for a resume is what woke a dead session.
 const PROBE_DONE_MS: f64 = 5.0 * 60_000.0;
@@ -2270,12 +2278,66 @@ pub fn cli_command() -> Option<Vec<String>> {
     cli_command_impl()
 }
 
+/// Per-try probe timeout for WARP under Auto: the first two exits get the full 45 second probe,
+/// later ones only 15 seconds (and never past the whole-event deadline).
+fn warp_probe_timeout(try_number: i64, remaining: Duration) -> Duration {
+    let per_try = if try_number <= WARP_FULL_PROBE_TRIES {
+        Duration::from_millis(PROBE_TIMEOUT_MS)
+    } else {
+        Duration::from_millis(WARP_SHORT_PROBE_TIMEOUT_MS)
+    };
+    per_try.min(remaining)
+}
+
+/// Bounded WARP probe under Auto's short limit-event hunt. The timeout is passed into the probe
+/// itself so it still deletes its session and clears the probing marker before returning.
+async fn probe_warp_state(
+    command: Vec<String>,
+    cancel_at: Option<u64>,
+    model: Option<&str>,
+    try_number: i64,
+    deadline: Instant,
+) -> String {
+    let remaining = deadline.saturating_duration_since(Instant::now());
+    if remaining.is_zero() {
+        return "failed".into();
+    }
+    probe_state_with_timeout(
+        command,
+        cancel_at,
+        model,
+        warp_probe_timeout(try_number, remaining),
+    )
+    .await
+}
+
 /// One probe, with a transport hiccup retried once so a stale socket is not read as a limit.
 async fn probe_state(command: Vec<String>, cancel_at: Option<u64>, model: Option<&str>) -> String {
+    probe_state_with_timeout(
+        command,
+        cancel_at,
+        model,
+        Duration::from_millis(PROBE_TIMEOUT_MS),
+    )
+    .await
+}
+
+async fn probe_state_with_timeout(
+    command: Vec<String>,
+    cancel_at: Option<u64>,
+    model: Option<&str>,
+    timeout: Duration,
+) -> String {
+    let deadline = Instant::now() + timeout;
     let model = model.map(|s| Value::String(s.to_string()));
-    let mut state = probe_ip_impl(command.clone(), model.clone(), cancel_at)
-        .await
-        .unwrap_or_else(|_| "failed".into());
+    let remaining = deadline.saturating_duration_since(Instant::now());
+    let mut state = if remaining.is_zero() {
+        "failed".to_string()
+    } else {
+        probe_ip_impl(command.clone(), model.clone(), cancel_at, remaining)
+            .await
+            .unwrap_or_else(|_| "failed".into())
+    };
     if state == "stopped" || is_cancelled(cancel_at) {
         return "stopped".into();
     }
@@ -2283,7 +2345,11 @@ async fn probe_state(command: Vec<String>, cancel_at: Option<u64>, model: Option
         if cancellable_sleep(Duration::from_millis(700), cancel_at).await {
             return "stopped".into();
         }
-        state = probe_ip_impl(command, model, cancel_at)
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        if remaining.is_zero() {
+            return "failed".into();
+        }
+        state = probe_ip_impl(command, model, cancel_at, remaining)
             .await
             .unwrap_or_else(|_| "failed".into());
         if state == "stopped" || is_cancelled(cancel_at) {
@@ -2331,10 +2397,21 @@ fn stopped_value(mode: String) -> Value {
     })
 }
 
-/// Under Auto, WARP gets the configured attempt budget on fresh exits before it hands over to
-/// Psiphon. A route picked by hand has nowhere to move to, so it keeps its whole budget.
-fn route_is_spent(warp_tries: i64, budget: i64, auto_route: bool) -> bool {
-    auto_route && warp_tries >= budget.max(1)
+/// Under Auto, WARP gets a fixed short budget on fresh exits before it hands over to Psiphon.
+/// A route picked by hand has nowhere to move to, so it keeps its whole configured budget.
+fn route_is_spent(warp_tries: i64, auto_route: bool) -> bool {
+    auto_route && warp_tries >= WARP_TRIES_PER_LIMIT_EVENT.max(1)
+}
+
+/// Whether Auto's WARP hunt has spent its five tries or its whole-event time budget.
+fn warp_event_spent(tries: i64, now: Instant, deadline: Instant) -> bool {
+    tries >= WARP_TRIES_PER_LIMIT_EVENT.max(1) || now >= deadline
+}
+
+/// A WARP registration that answered HTTP 429 (or left the cooldown active) ends the hunt at once
+/// and hands the limit event back to Psiphon instead of spending more tries.
+fn warp_stop_on_429(result: &Value, registration_blocked: bool) -> bool {
+    result["rateLimited"].as_bool() == Some(true) || registration_blocked
 }
 
 /// Rotates until the free model really answers on the new address. This is what makes "the limit
@@ -2375,6 +2452,9 @@ pub(crate) async fn rotate_until_answer_from(
     let budget = max_tries.max(1);
     // Absolute end of the budget: `base` addresses were already spent by an earlier retry.
     let last_try = base + budget;
+    // Auto's WARP hunt is bounded by a whole-event deadline too, so a run of slow probes cannot
+    // keep Psiphon waiting for the full global attempt budget.
+    let warp_deadline = Instant::now() + Duration::from_millis(WARP_BUDGET_MS);
     // Auto prefers WARP on every limit event. When the current route is Psiphon, give WARP a
     // fresh chance first (unless its HTTP 429 cooldown is still active); if WARP answers clean,
     // the hunt ends there, otherwise fall through to rotating Psiphon as before.
@@ -2386,7 +2466,6 @@ pub(crate) async fn rotate_until_answer_from(
             stop_generation(),
             Some(cancel_at),
             base + 1,
-            budget,
         )
         .await
         {
@@ -2455,7 +2534,18 @@ pub(crate) async fn rotate_until_answer_from(
             format!("Testing {ip_label} — {}…", attempt_label(1, budget, load_saved().rotate_forever)),
             ip_s,
         );
-        probe_state(command.clone(), Some(cancel_at), probe_model.as_deref()).await
+        if load_saved().auto_route && load_saved().mode == "WARP" {
+            probe_warp_state(
+                command.clone(),
+                Some(cancel_at),
+                probe_model.as_deref(),
+                1,
+                warp_deadline,
+            )
+            .await
+        } else {
+            probe_state(command.clone(), Some(cancel_at), probe_model.as_deref()).await
+        }
     } else {
         "failed".to_string()
     };
@@ -2490,11 +2580,23 @@ pub(crate) async fn rotate_until_answer_from(
         touch_lock();
         let forever = load_saved().rotate_forever;
         // In until-success mode WARP keeps trying fresh exits until it hits Cloudflare's HTTP 429
-        // cooldown or spends the configured attempt budget, then hands over to Psiphon. Psiphon
+        // cooldown or spends Auto's short WARP budget, then hands over to Psiphon. Psiphon
         // keeps searching its cleaner exits instead of bouncing back to a blocked WARP.
         if forever
+            && load_saved().auto_route
+            && load_saved().mode == "WARP"
+            && Instant::now() >= warp_deadline
+        {
+            let _ = auto_status(
+                "Auto: WARP time budget spent; trying Psiphon…".into(),
+                None,
+                None,
+            );
+            break;
+        }
+        if forever
             && load_saved().mode != "PSIPHON"
-            && route_is_spent(tries - base, budget, load_saved().auto_route)
+            && route_is_spent(tries - base, load_saved().auto_route)
         {
             break;
         }
@@ -2536,7 +2638,6 @@ pub(crate) async fn rotate_until_answer_from(
                 stop_generation(),
                 Some(cancel_at),
                 tries,
-                budget,
             )
             .await
             {
@@ -2659,7 +2760,19 @@ pub(crate) async fn rotate_until_answer_from(
             format!("Testing {ip_label} — {}…", attempt_label(tries, budget, forever)),
             ip_s.clone(),
         );
-        state = probe_state(command.clone(), Some(cancel_at), probe_model.as_deref()).await;
+        let probe_mode = load_saved().mode;
+        state = if load_saved().auto_route && probe_mode == "WARP" {
+            probe_warp_state(
+                command.clone(),
+                Some(cancel_at),
+                probe_model.as_deref(),
+                tries - base,
+                warp_deadline,
+            )
+            .await
+        } else {
+            probe_state(command.clone(), Some(cancel_at), probe_model.as_deref()).await
+        };
         if state == "stopped" || rotation_cancelled(cancel_at) {
             return Ok(stopped_value(load_saved().mode));
         }
@@ -2987,7 +3100,6 @@ async fn recheck_warp_after_psiphon(
     stop_gen: u64,
     cancel_at: Option<u64>,
     attempt: i64,
-    budget: i64,
 ) -> Option<Value> {
     if !load_saved().auto_route || load_saved().mode != "PSIPHON" {
         return None;
@@ -2998,7 +3110,8 @@ async fn recheck_warp_after_psiphon(
     if stop_changed(stop_gen) || cancel_at.is_some_and(rotation_cancelled) {
         return None;
     }
-    let cap = budget.max(1);
+    let cap = WARP_TRIES_PER_LIMIT_EVENT.max(1);
+    let deadline = Instant::now() + Duration::from_millis(WARP_BUDGET_MS);
     let _ = auto_status(
         "Auto: checking WARP before rotating Psiphon…".into(),
         None,
@@ -3034,12 +3147,19 @@ async fn recheck_warp_after_psiphon(
             let ip_label = ip_s.as_deref().unwrap_or("new IP");
             emit_rotate_progress(
                 attempt.max(1),
-                budget,
+                cap,
                 true,
                 format!("WARP answered after the 429 cooldown; testing {ip_label}…"),
                 ip_s.clone(),
             );
-            let state = probe_state(command.to_vec(), cancel_at, probe_model).await;
+            let state = probe_warp_state(
+                command.to_vec(),
+                cancel_at,
+                probe_model,
+                1,
+                deadline,
+            )
+            .await;
             if stop_changed(stop_gen) || cancel_at.is_some_and(rotation_cancelled) {
                 return None;
             }
@@ -3067,14 +3187,14 @@ async fn recheck_warp_after_psiphon(
             }
         }
     }
-    while attempts < cap {
+    while !warp_event_spent(attempts, Instant::now(), deadline) {
         if stop_changed(stop_gen) || cancel_at.is_some_and(rotation_cancelled) {
             return None;
         }
         let shown = attempt.saturating_add(attempts).max(1);
         emit_rotate_progress(
             shown,
-            budget,
+            cap,
             true,
             format!(
                 "Auto: checking WARP with a fresh registration (try {}/{cap})…",
@@ -3099,7 +3219,7 @@ async fn recheck_warp_after_psiphon(
         if rotated["stopped"].as_bool() == Some(true) {
             return Some(stopped_value(load_saved().mode));
         }
-        if rotated["rateLimited"].as_bool() == Some(true) || warp_registration_blocked() {
+        if warp_stop_on_429(&rotated, warp_registration_blocked()) {
             restore_psiphon_after_warp_recheck(stop_gen, cancel_at).await;
             return None;
         }
@@ -3124,12 +3244,19 @@ async fn recheck_warp_after_psiphon(
         let ip_label = ip_s.as_deref().unwrap_or("new IP");
         emit_rotate_progress(
             shown,
-            budget,
+            cap,
             true,
             format!("Auto: testing WARP {ip_label}…"),
             ip_s.clone(),
         );
-        let state = probe_state(command.to_vec(), cancel_at, probe_model).await;
+        let state = probe_warp_state(
+            command.to_vec(),
+            cancel_at,
+            probe_model,
+            attempts,
+            deadline,
+        )
+        .await;
         if stop_changed(stop_gen) || cancel_at.is_some_and(rotation_cancelled) {
             return None;
         }
@@ -3204,6 +3331,7 @@ pub(super) async fn auto_next(command: &[String], probe_model: Option<&str>) -> 
         // giving up and failing closed on the original rate-limited route.
         let forever = load_saved().rotate_forever;
         let budget = load_saved().attempts.max(1);
+        let warp_deadline = Instant::now() + Duration::from_millis(WARP_BUDGET_MS);
         let mut tries = 1_i64;
         let mut net = v;
         let mut bad_ips: HashSet<String> = HashSet::new();
@@ -3211,6 +3339,8 @@ pub(super) async fn auto_next(command: &[String], probe_model: Option<&str>) -> 
         let first_known_limited = first_ip.as_deref().is_some_and(limited_ip_active);
         let mut state = if first_known_limited {
             "limit".to_string()
+        } else if load_saved().auto_route && load_saved().mode == "WARP" {
+            probe_warp_state(command.to_vec(), None, probe_model, 1, warp_deadline).await
         } else {
             probe_state(command.to_vec(), None, probe_model).await
         };
@@ -3239,20 +3369,29 @@ pub(super) async fn auto_next(command: &[String], probe_model: Option<&str>) -> 
             if mode_now.is_empty() || mode_now == "NONE" {
                 break;
             }
-            // Only Psiphon under until-success keeps searching without a cap. WARP gets the
-            // configured attempt budget on fresh exits before it hands over again.
+            // Only Psiphon under until-success keeps searching without a cap. Auto's WARP gets its
+            // short fixed budget and deadline on fresh exits before Auto moves on.
+            let auto_warp = load_saved().auto_route && mode_now == "WARP";
+            if auto_warp && warp_event_spent(tries, Instant::now(), warp_deadline) {
+                break;
+            }
+            let route_cap = if auto_warp {
+                WARP_TRIES_PER_LIMIT_EVENT
+            } else {
+                budget
+            };
             let unlimited = forever && mode_now == "PSIPHON";
-            if !unlimited && tries >= budget {
+            if !unlimited && tries >= route_cap {
                 break;
             }
             let cur_label = probe::mode_label(&mode_now);
             emit_rotate_progress(
                 tries + 1,
-                budget,
+                route_cap,
                 unlimited,
                 format!(
                     "Previous IP {state}. Changing {cur_label} IP — {}…",
-                    attempt_label(tries + 1, budget, unlimited)
+                    attempt_label(tries + 1, route_cap, unlimited)
                 ),
                 None,
             );
@@ -3303,11 +3442,11 @@ pub(super) async fn auto_next(command: &[String], probe_model: Option<&str>) -> 
                 same_ip_streak += 1;
                 emit_rotate_progress(
                     tries,
-                    budget,
+                    route_cap,
                     unlimited,
                     format!(
                         "{cur_label} returned the {why} {ip_label}; skipping the probe — {}…",
-                        attempt_label(tries, budget, unlimited)
+                        attempt_label(tries, route_cap, unlimited)
                     ),
                     ip_s.clone(),
                 );
@@ -3322,7 +3461,11 @@ pub(super) async fn auto_next(command: &[String], probe_model: Option<&str>) -> 
                 continue;
             }
             same_ip_streak = 0;
-            state = probe_state(command.to_vec(), None, probe_model).await;
+            state = if auto_warp {
+                probe_warp_state(command.to_vec(), None, probe_model, tries, warp_deadline).await
+            } else {
+                probe_state(command.to_vec(), None, probe_model).await
+            };
             if stop_changed(stop_gen) {
                 return Some(stopped_value(load_saved().mode));
             }
@@ -3449,7 +3592,13 @@ pub async fn new_ip() -> Result<Value, String> {
 
 /// Port of `probeIp` (`infinite.ts:1304`).
 pub async fn probe_ip(command: Vec<String>, model: Option<Value>) -> Result<String, String> {
-    probe_ip_impl(command, model, None).await
+    probe_ip_impl(
+        command,
+        model,
+        None,
+        Duration::from_millis(PROBE_TIMEOUT_MS),
+    )
+    .await
 }
 
 /// Port of `cleanupProbeSessions` (`infinite.ts:1373`).
@@ -3873,13 +4022,66 @@ mod tests {
 
     #[test]
     fn auto_hands_over_a_spent_route_to_the_next_one() {
-        assert!(!super::route_is_spent(0, 3, true));
-        assert!(!super::route_is_spent(2, 3, true));
-        assert!(super::route_is_spent(3, 3, true), "attempt budget spent on WARP");
-        assert!(super::route_is_spent(9, 3, true));
+        assert!(!super::route_is_spent(0, true));
+        assert!(!super::route_is_spent(4, true));
+        assert!(
+            super::route_is_spent(5, true),
+            "Auto WARP stops after five fresh exits"
+        );
+        assert!(super::route_is_spent(9, true));
         // A route picked by hand has nowhere to move on to: it keeps the attempts it was given.
-        assert!(!super::route_is_spent(0, 5, false));
-        assert!(!super::route_is_spent(9, 9, false));
+        assert!(!super::route_is_spent(0, false));
+        assert!(!super::route_is_spent(9, false));
+    }
+
+    #[test]
+    fn auto_warp_probe_timeout_shrinks_after_two_full_tries_and_caps_total_budget() {
+        use std::time::Duration;
+        assert_eq!(
+            super::warp_probe_timeout(1, Duration::from_secs(90)),
+            Duration::from_secs(45)
+        );
+        assert_eq!(
+            super::warp_probe_timeout(2, Duration::from_secs(90)),
+            Duration::from_secs(45)
+        );
+        assert_eq!(
+            super::warp_probe_timeout(3, Duration::from_secs(90)),
+            Duration::from_secs(15)
+        );
+        assert_eq!(
+            super::warp_probe_timeout(5, Duration::from_secs(90)),
+            Duration::from_secs(15)
+        );
+        assert_eq!(
+            super::warp_probe_timeout(3, Duration::from_secs(4)),
+            Duration::from_secs(4),
+            "never exceeds the remaining whole-event budget"
+        );
+        assert_eq!(super::WARP_TRIES_PER_LIMIT_EVENT, 5);
+        assert_eq!(super::WARP_BUDGET_MS, 90_000);
+    }
+
+    #[test]
+    fn auto_warp_hunt_stops_at_five_tries_or_its_deadline() {
+        use std::time::{Duration, Instant};
+        use serde_json::json;
+        let now = Instant::now();
+        let deadline = now + Duration::from_secs(90);
+        assert!(!super::warp_event_spent(0, now, deadline));
+        assert!(!super::warp_event_spent(4, now, deadline));
+        assert!(super::warp_event_spent(5, now, deadline));
+        assert!(!super::warp_event_spent(1, now, deadline));
+        assert!(super::warp_event_spent(1, deadline, deadline));
+        assert!(super::warp_event_spent(
+            1,
+            deadline + Duration::from_secs(1),
+            deadline
+        ));
+        assert!(super::warp_stop_on_429(&json!({ "rateLimited": true }), false));
+        assert!(super::warp_stop_on_429(&json!({ "ok": false }), true));
+        assert!(!super::warp_stop_on_429(&json!({ "ok": false }), false));
+        assert!(!super::warp_stop_on_429(&json!({ "ok": true }), false));
     }
 
     #[test]

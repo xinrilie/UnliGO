@@ -107,10 +107,12 @@ pub(super) async fn probe_ip_impl(
     command: Vec<String>,
     model: Option<Value>,
     cancel_at: Option<u64>,
+    probe_timeout: Duration,
 ) -> Result<String, String> {
     if is_cancelled(cancel_at) {
         return Ok("stopped".into());
     }
+    let probe_timeout = probe_timeout.min(Duration::from_secs(45));
     let m = model
         .as_ref()
         .and_then(|v| v.as_str())
@@ -122,12 +124,12 @@ pub(super) async fn probe_ip_impl(
         .unwrap_or((None, None));
 
     let (Some(base), pass) = sidecar else {
-        return probe_cli(command, m, cancel_at).await;
+        return probe_cli(command, m, cancel_at, probe_timeout).await;
     };
 
     let stop_gen = super::stop_generation();
     let client = sidecar_client(5)?;
-    let probe_deadline = tokio::time::Instant::now() + Duration::from_secs(45);
+    let probe_deadline = tokio::time::Instant::now() + probe_timeout;
     let auth = pass.map(|p| format!("Basic {}", STANDARD.encode(format!("opencode:{p}"))));
     let mut parts = m.splitn(2, '/');
     let model_obj = match (parts.next(), parts.next()) {
@@ -296,6 +298,7 @@ async fn probe_cli(
     command: Vec<String>,
     model: &str,
     cancel_at: Option<u64>,
+    probe_timeout: Duration,
 ) -> Result<String, String> {
     if is_cancelled(cancel_at) {
         return Ok("stopped".into());
@@ -370,7 +373,7 @@ async fn probe_cli(
         }
         let out_reader = drain(child.stdout.take());
         let err_reader = drain(child.stderr.take());
-        let deadline = std::time::Instant::now() + Duration::from_secs(60);
+        let deadline = std::time::Instant::now() + probe_timeout;
         let (ok, cancelled) = loop {
             if is_cancelled(cancel_at) {
                 let _ = child.kill();
@@ -1519,7 +1522,13 @@ async fn hunt_chain(
         let ip_label = ip.as_deref().unwrap_or("the new IP");
         let test_msg = format!("Testing {ip_label} — {}…", attempt_label(tries, max, forever));
         emit_rotate_progress(tries, max, forever, test_msg, ip.clone());
-        let mut state = probe_ip_impl(command.clone(), model.clone().map(Value::String), Some(cancel_at)).await?;
+        let mut state = probe_ip_impl(
+            command.clone(),
+            model.clone().map(Value::String),
+            Some(cancel_at),
+            Duration::from_secs(45),
+        )
+        .await?;
         if state == "stopped" || super::rotation_cancelled(cancel_at) {
             let _ = auto_status("auto-rotate stopped by user.".into(), Some(true), time_str);
             return Ok(serde_json::json!({ "ok": false, "stopped": true, "message": "Stopped." }));
@@ -1529,7 +1538,13 @@ async fn hunt_chain(
                 let _ = auto_status("auto-rotate stopped by user.".into(), Some(true), time_str);
                 return Ok(serde_json::json!({ "ok": false, "stopped": true, "message": "Stopped." }));
             }
-            state = probe_ip_impl(command.clone(), model.clone().map(Value::String), Some(cancel_at)).await?;
+            state = probe_ip_impl(
+                command.clone(),
+                model.clone().map(Value::String),
+                Some(cancel_at),
+                Duration::from_secs(45),
+            )
+            .await?;
             if state == "stopped" || super::rotation_cancelled(cancel_at) {
                 let _ = auto_status("auto-rotate stopped by user.".into(), Some(true), time_str);
                 return Ok(serde_json::json!({ "ok": false, "stopped": true, "message": "Stopped." }));
